@@ -21,6 +21,14 @@ DEFAULT_POLICY = "strict"
 ID_PATTERN = re.compile(r"SPDXRef-[A-Za-z0-9.-]{1,40}")
 TERM_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,63}")
 
+# Four mandatory document keys plus one optional document identifier, so the
+# accepted vocabulary stays at five top-level keys; anything else is rejected.
+REQUIRED_DOCUMENT_KEYS = frozenset(
+    {"spdxVersion", "name", "elements", "relationships"}
+)
+OPTIONAL_DOCUMENT_KEYS = frozenset({"spdxId"})
+ALLOWED_DOCUMENT_KEYS = REQUIRED_DOCUMENT_KEYS | OPTIONAL_DOCUMENT_KEYS
+
 
 def _text(value, limit):
     if not isinstance(value, str) or not value.isascii():
@@ -46,6 +54,7 @@ def _reject(stage, reason):
         "packages": [],
         "denied": [],
         "allowed": [],
+        "unknown": [],
     }
 
 
@@ -69,27 +78,34 @@ def spdx_id(value):
     """Check one element identifier against the SPDX reference form."""
     if not isinstance(value, str):
         raise ValueError(ERROR)
-    if not value.startswith("SPDXRef-") or len(value) > MAX_ID:
+    if len(value) > MAX_ID or ID_PATTERN.fullmatch(value) is None:
         raise ValueError(ERROR)
     return value
 
 
 def license_expr(value):
-    """Fold a flat license expression into sorted and deduplicated groups."""
+    """Fold a flat license expression into sorted and deduplicated groups.
+
+    AND binds tighter than OR, so the expression is split into OR groups
+    first and each group into AND terms afterwards. Terms inside a group are
+    deduplicated and sorted lexicographically; the groups themselves are
+    deduplicated and sorted lexicographically as well.
+    """
     if not isinstance(value, str) or not value.isascii():
         raise ValueError(ERROR)
     text = value.strip()
     if not 1 <= len(text) <= MAX_LICENSE:
         raise ValueError(ERROR)
-    groups = []
-    terms = []
-    for term in text.replace(" OR ", " AND ").split(" AND "):
-        term = term.strip()
-        if not TERM_PATTERN.fullmatch(term):
-            raise ValueError(ERROR)
-        terms.append(term)
-    groups.append(tuple(terms))
-    ordered = sorted(set(groups))
+    groups = set()
+    for raw_group in text.split(" OR "):
+        terms = set()
+        for raw_term in raw_group.split(" AND "):
+            term = raw_term.strip()
+            if TERM_PATTERN.fullmatch(term) is None:
+                raise ValueError(ERROR)
+            terms.add(term)
+        groups.add(tuple(sorted(terms)))
+    ordered = sorted(groups)
     return " OR ".join(" AND ".join(group) for group in ordered)
 
 
@@ -97,11 +113,13 @@ def parse_document(document):
     """Read elements and relationships without resolving any reference."""
     if not isinstance(document, dict):
         raise ValueError(ERROR)
-    if set(document) != {"spdxVersion", "name", "elements", "relationships"}:
+    keys = set(document)
+    if not REQUIRED_DOCUMENT_KEYS <= keys <= ALLOWED_DOCUMENT_KEYS:
         raise ValueError(ERROR)
     if document["spdxVersion"] != VERSION:
         raise ValueError(ERROR)
     name = _name(document["name"])
+    document_id = spdx_id(document["spdxId"]) if "spdxId" in document else None
     elements = document["elements"]
     relationships = document["relationships"]
     if not isinstance(elements, list) or not 1 <= len(elements) <= MAX_ELEMENTS:
@@ -114,6 +132,8 @@ def parse_document(document):
         if not isinstance(item, dict) or set(item) != {"spdxId", "type", "name", "license"}:
             raise ValueError(ERROR)
         ident = spdx_id(item["spdxId"])
+        if ident in ids:
+            raise ValueError(ERROR)
         ids.add(ident)
         if item["type"] not in ELEMENT_TYPES:
             raise ValueError(ERROR)
@@ -129,6 +149,8 @@ def parse_document(document):
         if item["type"] not in REL_TYPES:
             raise ValueError(ERROR)
         edge = (spdx_id(item["from"]), item["type"], spdx_id(item["to"]))
+        if edge in seen:
+            raise ValueError(ERROR)
         seen.add(edge)
         parsed_relationships.append({"from": edge[0], "type": edge[1], "to": edge[2]})
     state = {
@@ -140,6 +162,8 @@ def parse_document(document):
         ),
         "ids": sorted(ids),
     }
+    if document_id is not None:
+        state["documentId"] = document_id
     state["stage"] = "parse"
     state["stages"] = list(STAGES[:1])
     return state
@@ -153,10 +177,16 @@ def link_relationships(parsed):
     depends = {ident: [] for ident in parsed["ids"]}
     contains = {ident: [] for ident in parsed["ids"]}
     for edge in parsed["relationships"]:
+        source = edge["from"]
+        target = edge["to"]
+        if source not in known or target not in known:
+            raise ValueError(ERROR)
+        if source == target:
+            raise ValueError(ERROR)
         if edge["type"] == "DEPENDS_ON":
-            depends[edge["from"]].append(edge["to"])
+            depends[source].append(target)
         elif edge["type"] == "CONTAINS":
-            contains[edge["from"]].append(edge["to"])
+            contains[source].append(target)
     state = dict(parsed)
     state["depends"] = {key: sorted(value) for key, value in depends.items()}
     state["contains"] = {key: sorted(value) for key, value in contains.items()}
@@ -167,13 +197,34 @@ def link_relationships(parsed):
 
 
 def detect_cycles(linked):
-    """Refuse a dependency graph in which a package reaches itself."""
+    """Refuse a dependency graph in which a package reaches itself.
+
+    Only DEPENDS_ON edges form the directed graph. A back edge of any length
+    is a cycle; diamond-shaped shared dependencies stay acyclic.
+    """
     if linked.get("state") != "linked":
         return linked
     edges = linked["depends"]
-    for node in sorted(edges):
-        if node in edges[node]:
-            raise ValueError(ERROR)
+    color = {node: 0 for node in edges}  # 0 = unseen, 1 = active, 2 = done
+    for start in sorted(edges):
+        if color[start] != 0:
+            continue
+        stack = [(start, iter(sorted(edges[start])))]
+        color[start] = 1
+        while stack:
+            node, neighbours = stack[-1]
+            advanced = False
+            for neighbour in neighbours:
+                if color[neighbour] == 1:
+                    raise ValueError(ERROR)
+                if color[neighbour] == 0:
+                    color[neighbour] = 1
+                    stack.append((neighbour, iter(sorted(edges[neighbour]))))
+                    advanced = True
+                    break
+            if not advanced:
+                color[node] = 2
+                stack.pop()
     state = dict(linked)
     state["state"] = "acyclic"
     state["stage"] = "cycle"
@@ -182,7 +233,12 @@ def detect_cycles(linked):
 
 
 def evaluate_license(acyclic, policy=DEFAULT_POLICY):
-    """Judge every license expression against the allowed set."""
+    """Judge every license expression against the allowed set.
+
+    OR groups are alternatives: one group whose every term is allowed clears
+    the element. NOASSERTION is unknown: refused under the strict policy and
+    admitted (and recorded) under the relaxed policy.
+    """
     if policy not in POLICIES:
         raise ValueError(ERROR)
     if acyclic.get("state") != "acyclic":
@@ -191,20 +247,28 @@ def evaluate_license(acyclic, policy=DEFAULT_POLICY):
     denied = []
     unknown = []
     for item in acyclic["elements"]:
-        ok = True
+        ident = item["spdxId"]
+        element_ok = False
+        element_unknown = False
         for group in item["license"].split(" OR "):
             group_ok = True
+            group_unknown = False
             for term in group.split(" AND "):
                 if term == NOASSERTION:
-                    unknown.append(item["spdxId"])
+                    group_unknown = True
+                    element_unknown = True
+                    if policy == "strict":
+                        group_ok = False
                 elif term not in ALLOWED_LICENSES:
                     group_ok = False
-            if not group_ok:
-                ok = False
-        if ok:
-            allowed.append(item["spdxId"])
+            if group_ok:
+                element_ok = True
+        if element_ok:
+            allowed.append(ident)
+            if element_unknown and policy == "relaxed":
+                unknown.append(ident)
         else:
-            denied.append(item["spdxId"])
+            denied.append(ident)
     if denied:
         raise ValueError(ERROR)
     state = dict(acyclic)
@@ -238,12 +302,17 @@ def run_sbom(document, policy=DEFAULT_POLICY):
         cleared = evaluate_license(acyclic, policy)
     except ValueError:
         return _reject("license", "license_denied")
+    packages = [
+        item["spdxId"]
+        for item in cleared["elements"]
+        if item["type"] == "Package" and item["spdxId"] in set(cleared["allowed"])
+    ]
     return {
         "state": "reported",
         "stage": "report",
         "reason": "",
         "stages": list(STAGES),
-        "packages": list(cleared["allowed"]),
+        "packages": packages,
         "denied": [],
         "allowed": list(cleared["allowed"]),
         "unknown": list(cleared["unknown"]),
